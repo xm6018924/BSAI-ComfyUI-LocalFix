@@ -213,25 +213,17 @@ def _ensure_convert_old_quants_dedup():
 #    于是每个权重刷一行 "[WARNING] Pin error."（H3 Refine 二采实测 28 条）。
 #    处理：这类权重本来就无法锁页，直接跳过（行为与失败回退完全一致：不 pin），
 #    不再做注定失败的 cudaHostRegister，也不再刷 warning。
+#
+#    记账一致性（根治 unpin "not pinned" 刷屏的前半段）：core 的 PINNED_MEMORY 字典是
+#    pin/unpin 的唯一记账依据，pin 成功才写字典、unpin 成功才弹字典。这里**只缓存
+#    必然失败的块（负缓存）**，不再保留"成功白名单"——成功块若被缓存住，卸载弹字典后
+#    缓存条目残留，下次重新 pin 会命中旧缓存直接返回 True，却不再写字典；随后 unpin
+#    按 ptr 查字典自然 miss，刷 "Tried to unpin tensor not pinned by ComfyUI"。
+#    成功路径准入里已有 tensor.is_pinned() 兜底，重复注册本就会被 core 挡住，无需白名单。
 
 
 def _ensure_pin_memory_mmap_guard():
-    """接管 comfy.model_management.pin_memory：注册失败一律静默 + 负缓存。
-
-    背景（本机 cudart 返回码实测）：aimdo 打开后 load_safetensors 走 ModelMMAP，
-    权重是**只读**文件映射视图；对只读映射页做 cudaHostRegister 必然返回
-    cudaErrorMemoryAllocation(2)。core 的 pin_memory 在 model_management.py:1697
-    对每个失败张量 logging.warning("Pin error.")，于是一次加载刷出上百行。
-
-    这里不是简单屏蔽日志，而是重写这一步：
-      1) 先做与 core 完全相同的准入判断(类型/CPU/已锁/连续/大小/headroom)；
-      2) 按 (data_ptr, nbytes) 缓存结果 —— 成功进白名单, 失败进负缓存,
-         同一块内存第二次直接返回, 不再重复尝试注册;
-      3) 已知 aimdo 只读映射(storage 带 _comfy_tensor_mmap_refs / _comfy_tensor_file_slice)
-         连尝试都不做;
-      4) 仍失败时调用 discard_cuda_async_error() 清掉异步错误，不打印。
-    返回 False 的语义与 core 失败分支完全一致：这些权重不锁页，走普通 H2D。
-    """
+    """接管 comfy.model_management.pin_memory：注册失败静默 + 负缓存，字典记账与 core 严格一致。"""
     from comfy import model_management as mm
     from comfy import memory_management as cmem
     import torch
@@ -240,10 +232,14 @@ def _ensure_pin_memory_mmap_guard():
 
     _orig_pin_memory = mm.pin_memory
     _neg = {}      # (ptr, size) -> False  注册必然失败的内存块
-    _pos = {}      # (ptr, size) -> True   已成功锁页
-    _state = {"fail": 0, "skip_mmap": 0, "reported_fail": False}
+    _state = {"fail": 0, "skip_mmap": 0, "success": 0, "disable": False, "reported_fail": False}
 
     def _bsai_pin_memory(tensor, evict_active=True):
+        # v14.570 (2026-12-03): 本进程内一旦确认"这类权重根本锁不住页", 就不再逐个重试。
+        # aimdo 权重是只读文件映射, ptr 会随重载漂移, 单块负缓存命不中 -> 每段渲染都要再做
+        # 一轮注定失败的 cudaHostRegister(每次都是一次 CUDA 调用 + 清错误)。
+        if _state["disable"]:
+            return False
         try:
             if mm.MAX_PINNED_MEMORY <= 0:
                 return False
@@ -260,8 +256,6 @@ def _ensure_pin_memory_mmap_guard():
             if ptr == 0 or size <= 0:
                 return False
             key = (ptr, size)
-            if key in _pos:
-                return True
             if key in _neg:
                 return False
             try:
@@ -278,14 +272,24 @@ def _ensure_pin_memory_mmap_guard():
             if not mm.ensure_pin_registerable(size, evict_active=evict_active):
                 return False
             if torch.cuda.cudart().cudaHostRegister(ptr, size, 1) == 0:
+                # 与 core 完全一致：注册成功才写 PINNED_MEMORY 字典记账
                 mm.PINNED_MEMORY[ptr] = size
                 mm.TOTAL_PINNED_MEMORY += size
-                _pos[key] = True
+                _state["success"] += 1
+                _neg.pop(key, None)
                 return True
             # 注册失败(通常是只读映射锁不了页): 清异步错误, 静默, 负缓存
             mm.discard_cuda_async_error()
             _neg[key] = False
             _state["fail"] += 1
+            # v14.570: 连续失败且一次都没成功 -> 整体停用(本进程内), 不再逐块重试。
+            # 行为与失败回退完全一致(不 pin), 只是省掉后续每段渲染的失败注册开销。
+            if not _state["disable"] and _state["fail"] >= 12 and _state["success"] == 0:
+                _state["disable"] = True
+                print(f"[BSAI LocalFix] pin_memory: 已连续失败 {_state['fail']} 次且 0 次成功, "
+                      f"本进程内停止 pin 尝试 (skip_mmap={_state['skip_mmap']}); "
+                      f"权重走可分页内存搬运, 功能不受影响", flush=True)
+                return False
             if not _state["reported_fail"]:
                 _state["reported_fail"] = True
                 print("[BSAI LocalFix] pin_memory: 部分权重注册 cudaHostRegister 失败"
@@ -295,11 +299,123 @@ def _ensure_pin_memory_mmap_guard():
         except Exception:
             return False
 
+    def _bsai_purge_pin_cache(key):
+        _neg.pop(key, None)
+
     _bsai_pin_memory._bsai_pin_guard = True
     _bsai_pin_memory._bsai_original = _orig_pin_memory
     _bsai_pin_memory._bsai_stats = _state
+    _bsai_pin_memory._bsai_neg = _neg
+    _bsai_pin_memory._bsai_purge = _bsai_purge_pin_cache
     mm.pin_memory = _bsai_pin_memory
-    print("[BSAI LocalFix] 已接管 pin_memory：失败静默 + 负缓存（彻底消除 Pin error 刷屏）")
+    print("[BSAI LocalFix] 已接管 pin_memory：失败静默 + 负缓存（字典记账与 core 严格一致）")
+
+
+def _ensure_unpin_memory_consistency():
+    """接管 comfy.model_management.unpin_memory：按真实 CUDA 锁页状态收口记账，根治误报刷屏。
+
+    背景（实测栈：H3 Audio/Video VAE 的普通 ModelPatcher 在反复 load/unload 装卸时，
+    model_patcher.unpin_weight → unpin_memory）。core 只按 ``PINNED_MEMORY[ptr]`` 字典
+    判断，字典 miss 就直接 ``logging.warning("Tried to unpin tensor not pinned by
+    ComfyUI")``。字典条目可能因权重 `.data` 被换载/重铸导致 ptr 漂移、或上层用 torch
+    原生 ``tensor.pin_memory()`` 锁页（绕过字典）而缺失。
+
+    这里不是把警告静默掉，而是在记账层把两种情况分清并各自收口：
+      1) 字典命中 → 走 core 原逻辑（注销、弹字典、扣预算），成功后同步清掉 pin 负缓存；
+      2) 字典 miss 且张量**未被 CUDA 锁页**：它本来就没进 ComfyUI 记账，无可释放，
+         直接返回 False，不再刷警告；
+      3) 字典 miss 但张量**仍被 CUDA 锁页**：属于记账丢失的孤儿注册，best-effort
+         cudaHostUnregister 释放该页（避免锁页内存泄漏），保守地不动 TOTAL 预算，
+         并把前若干例的调用栈/张量身份写入诊断文件留痕，便于追溯是哪条换载路径丢账。
+    """
+    from comfy import model_management as mm
+    import torch
+    import traceback
+    import tempfile
+    if getattr(mm.unpin_memory, "_bsai_unpin_guard", False):
+        return
+
+    _orig_unpin_memory = mm.unpin_memory
+    _pin_guard = getattr(mm.pin_memory, "_bsai_purge", None)
+    _audit = {"records": 0, "cap": 12, "orphan": 0, "never": 0}
+
+    def _audit_path():
+        try:
+            comfy_root = os.path.dirname(_custom_nodes_dir())
+            d = os.path.join(comfy_root, "output", "bsai_clips", "_diag")
+            os.makedirs(d, exist_ok=True)
+            return os.path.join(d, "unpin_audit.log")
+        except Exception:
+            return os.path.join(tempfile.gettempdir(), "bsai_unpin_audit.log")
+
+    def _record_audit(tensor, ptr, size, reason):
+        _audit[reason] += 1
+        if _audit["records"] >= _audit["cap"]:
+            return
+        try:
+            _audit["records"] += 1
+            lines = traceback.format_stack(limit=14)
+            info = (
+                f"[BSAI unpin audit #{_audit['records']}] reason={reason} "
+                f"type={type(tensor).__name__} dtype={getattr(tensor, 'dtype', None)} "
+                f"shape={tuple(getattr(tensor, 'shape', ()))} ptr=0x{ptr:x} nbytes={size} "
+                f"is_pinned={bool(tensor.is_pinned())} dict_entries={len(mm.PINNED_MEMORY)} "
+                f"total_pinned={mm.TOTAL_PINNED_MEMORY}\n"
+            )
+            with open(_audit_path(), "a", encoding="utf-8", errors="replace") as f:
+                f.write(info + "".join("    " + ln for ln in lines) + "\n")
+        except Exception:
+            pass
+
+    def _bsai_unpin_memory(tensor):
+        try:
+            if mm.MAX_PINNED_MEMORY <= 0:
+                return False
+            if not mm.is_device_cpu(tensor.device):
+                return False
+            ptr = int(tensor.data_ptr())
+            size = int(tensor.nbytes)
+            key = (ptr, size)
+
+            if ptr in mm.PINNED_MEMORY:
+                # 字典命中：与 core 完全一致的正规注销路径
+                ok = _orig_unpin_memory(tensor)
+                if ok and _pin_guard is not None:
+                    _pin_guard(key)
+                return ok
+
+            # 字典 miss：按真实 CUDA 锁页状态分流
+            try:
+                pinned = bool(tensor.is_pinned())
+            except Exception:
+                pinned = False
+
+            if not pinned:
+                # 从未进 ComfyUI 记账（torch 原生 pin 失败/被跳过、mmap 只读映射、或已释放），
+                # 没有需要注销的 CUDA 注册，静默返回，不刷警告。
+                _record_audit(tensor, ptr, size, "never")
+                return False
+
+            # 孤儿注册：CUDA 仍锁着页但字典丢账。best-effort 注销释放，避免锁页内存泄漏。
+            try:
+                if torch.cuda.cudart().cudaHostUnregister(ptr) == 0:
+                    mm.discard_cuda_async_error()
+                else:
+                    mm.discard_cuda_async_error()
+            except Exception:
+                pass
+            _record_audit(tensor, ptr, size, "orphan")
+            if _pin_guard is not None:
+                _pin_guard(key)
+            return False
+        except Exception:
+            return False
+
+    _bsai_unpin_memory._bsai_unpin_guard = True
+    _bsai_unpin_memory._bsai_original = _orig_unpin_memory
+    _bsai_unpin_memory._bsai_stats = _audit
+    mm.unpin_memory = _bsai_unpin_memory
+    print("[BSAI LocalFix] 已接管 unpin_memory：按真实锁页状态收口记账（消除未注册张量误报刷屏）")
 
 
 def _ensure_custom_node_upstreams(root=None):
@@ -448,6 +564,11 @@ try:
     _ensure_pin_memory_mmap_guard()
 except Exception as e:                                    # 绝不因引导失败影响启动
     print(f"[BSAI LocalFix] pin_memory 补丁异常(已忽略): {e}")
+
+try:
+    _ensure_unpin_memory_consistency()
+except Exception as e:                                    # 绝不因引导失败影响启动
+    print(f"[BSAI LocalFix] unpin_memory 补丁异常(已忽略): {e}")
 
 try:
     _ensure_custom_node_upstreams()
