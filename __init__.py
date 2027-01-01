@@ -673,3 +673,59 @@ try:
     _ensure_manager_pip_blacklist()
 except Exception as e:                                    # 绝不因引导失败影响启动
     print(f"[BSAI LocalFix] Manager pip 黑名单补丁异常(已忽略): {e}")
+
+
+# ---- BSAI LocalFix: T8 MAGI-2 扁平 INT8 ConvRot 文本编码器自愈注入 ----
+# 上游插件 Comfyui-Magi2-Lightning-T8 只认 GGUF / BF16 目录 / FP8 / AWQ / GPTQ，
+# 不认扁平单文件 *_int8_convrot.safetensors。真正的接入逻辑放在本仓库的
+# bsai_t8_encoder.py（运行时 monkey-patch，不改上游源码）。
+# 这里只在 T8 的 __init__.py 末尾写入一行 hook；上游升级 / reset 冲掉 hook 后，
+# 下次启动本引导会幂等补回，hook 再调用 bsai_t8_encoder.apply() 重新生效。
+
+_T8_PLUGIN_DIR = "Comfyui-Magi2-Lightning-T8"
+_T8_HOOK_MARKER = "# ==== BSAI LocalFix: T8 INT8 ConvRot 编码器"
+
+_T8_HOOK_BLOCK = '''# ==== BSAI LocalFix: T8 INT8 ConvRot 编码器支持（自动注入，勿手改）====
+try:
+    import sys as _sys, os as _os
+    _bsai_lf = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "_BSAI_LocalFix")
+    if _os.path.isdir(_bsai_lf) and _bsai_lf not in _sys.path:
+        _sys.path.insert(0, _bsai_lf)
+    import bsai_t8_encoder as _bsai_t8
+    from .backend import encoders as _t8_enc, text as _t8_text
+    _bsai_t8.apply(_t8_enc, _t8_text)
+except Exception as _bsai_e:
+    print("[BSAI LocalFix] T8 encoder hook 异常(已忽略):", _bsai_e)
+# ==== BSAI LocalFix end ====
+'''
+
+
+def _ensure_t8_encoder_hook():
+    """幂等：把接入扁平 INT8 ConvRot 编码器的 hook 补进 T8 __init__.py。"""
+    init_py = os.path.join(_custom_nodes_dir(), _T8_PLUGIN_DIR, "__init__.py")
+    if not os.path.isfile(init_py):
+        return 0
+    try:
+        with open(init_py, encoding="utf-8") as f:
+            src = f.read()
+    except Exception as e:
+        print(f"[BSAI LocalFix] 读取 T8 __init__.py 失败: {e}")
+        return 0
+    if _T8_HOOK_MARKER in src:
+        return 0
+    try:
+        if not src.endswith("\n"):
+            src += "\n"
+        with open(init_py, "w", encoding="utf-8", newline="\n") as f:
+            f.write(src + "\n" + _T8_HOOK_BLOCK)
+        print("[BSAI LocalFix] 已注入 T8 INT8 ConvRot 编码器 hook（bsai_t8_encoder）")
+        return 1
+    except Exception as e:
+        print(f"[BSAI LocalFix] T8 编码器 hook 注入失败: {e}")
+        return 0
+
+
+try:
+    _ensure_t8_encoder_hook()
+except Exception as e:                                    # 绝不因引导失败影响启动
+    print(f"[BSAI LocalFix] T8 编码器 hook 自愈异常(已忽略): {e}")
