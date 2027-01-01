@@ -101,9 +101,11 @@ def _build_packed_class(text_mod):
         def __init__(self, path, config):
             from safetensors import safe_open
 
-            self.path = Path(path)
-            with safe_open(self.path, framework="pt", device="cpu") as f:
-                self.files = {key: self.path.name for key in f.keys()}
+            p = Path(path)
+            # 基类 file() 按「目录 / 文件名」拼路径，故 self.path 存父目录，文件名进 files。
+            self.path = p.parent
+            with safe_open(p, framework="pt", device="cpu") as f:
+                self.files = {key: p.name for key in f.keys()}
 
         def embeddings(self, token_ids, device):
             import torch
