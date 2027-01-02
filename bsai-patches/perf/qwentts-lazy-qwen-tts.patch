@@ -1,0 +1,75 @@
+diff --git a/nodes.py b/nodes.py
+index 04e4610..9ee58ee 100644
+--- a/nodes.py
++++ b/nodes.py
+@@ -113,15 +113,30 @@ if current_dir not in sys.path:
+ if qwen_tts_dir not in sys.path:
+     sys.path.insert(0, qwen_tts_dir)
+ 
+-try:
+-    # 1. Try absolute import first (if user installed via pip)
+-    import qwen_tts
+-    Qwen3TTSModel = qwen_tts.Qwen3TTSModel
+-    VoiceClonePromptItem = qwen_tts.VoiceClonePromptItem
+-except ImportError:
++Qwen3TTSModel = None
++VoiceClonePromptItem = None
++_QWEN_TTS_ERR = None
++
++
++def _ensure_qwen_tts():
++    """BSAI perf: 惰性导入 qwen_tts（启动期净省 ~2.4s），仅在真正加载模型/读 .qvp 时触发。"""
++    global Qwen3TTSModel, VoiceClonePromptItem, _QWEN_TTS_ERR
++    if Qwen3TTSModel is not None:
++        return True
++    if _QWEN_TTS_ERR is not None:
++        return False
++    try:
++        import qwen_tts as _qt
++        Qwen3TTSModel = _qt.Qwen3TTSModel
++        VoiceClonePromptItem = _qt.VoiceClonePromptItem
++        return True
++    except ImportError:
++        pass
+     try:
+-        # 2. Fallback to local package import (relative or absolute via sys.path)
+-        from qwen_tts import Qwen3TTSModel, VoiceClonePromptItem
++        from qwen_tts import Qwen3TTSModel as _qm, VoiceClonePromptItem as _qv
++        Qwen3TTSModel = _qm
++        VoiceClonePromptItem = _qv
++        return True
+     except ImportError as e:
+         import traceback
+         print(f"\n❌ [Qwen3-TTS] Critical Import Error: {e}")
+@@ -131,10 +146,12 @@ except ImportError:
+         else:
+             print("   Traceback for debugging:")
+             traceback.print_exc()
+-            print("\n   Common fix: run 'pip install -r requirements.txt' in your ComfyUI environment.")
+-        
++            print("\n   Common fix: run 'pip install -r requirements.txt' in this ComfyUI environment.")
++
++        _QWEN_TTS_ERR = e
+         Qwen3TTSModel = None
+         VoiceClonePromptItem = None
++        return False
+ 
+ 
+ ATTENTION_OPTIONS = ["auto", "sage_attn", "flash_attn", "sdpa", "eager"]
+@@ -555,7 +572,7 @@ def load_qwen_model(model_type: str, model_choice: str, device: str, precision:
+             # Fall back to remote loading if download failed
+             print(f"🌐 [Qwen3-TTS] Loading remote model: {final_source}")
+ 
+-    if Qwen3TTSModel is None:
++    if not _ensure_qwen_tts():
+         raise RuntimeError(
+             "❌ [Qwen3-TTS] Model class is not loaded because the 'qwen_tts' package failed to import. "
+             "Please check the ComfyUI console for the detailed 'Critical Import Error' above."
+@@ -1537,6 +1554,7 @@ class LoadSpeakerNode:
+         # 2.2 Check for pre-computed features (.qvp)
+         if os.path.exists(qvp_path):
+             try:
++                _ensure_qwen_tts()
+                 # Set weights_only=False to allow custom VoiceClonePromptItem class (PyTorch 2.6+ compatibility)
+                 if hasattr(torch, 'serialization') and hasattr(torch.serialization, 'add_safe_globals'):
+                     # Optional: Could use add_safe_globals, but weights_only=False is more direct for local files

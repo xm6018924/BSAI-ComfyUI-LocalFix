@@ -10,12 +10,12 @@ bsai-patches/
   manifest.json            # 补丁清单（id / kind / 目标 / marker / 为什么）
   bsai_patch_runner.py     # 重打器（纯标准库）
   apply-patches.ps1        # 手工入口：-Check 只看，缺省 -Apply
-  perf/                    # 5 个 unified diff + 2 个 sitecustomize 片段
+  perf/                    # 8 个 unified diff + 2 个 sitecustomize 片段
   last-run.json            # 最近一次运行结果（自动生成）
   _bak/                    # 片段类补丁追加前的文件备份（自动生成）
 ```
 
-清单里 7 条（都能用 `apply-patches.ps1 -Check` 看状态）：
+清单里 10 条（都能用 `apply-patches.ps1 -Check` 看状态）：
 
 | id | 目标 | 收益 |
 | --- | --- | --- |
@@ -26,6 +26,9 @@ bsai-patches/
 | `yue2-service-negative-cache` | `Comfyui-YuE2-T8\nodes.py` | 探 8189 失败不再每次吃 2s；/object_info 24s → 9s |
 | `h3-readable-diagnostics-lazy-audio` | `comfyui-minimax-h3-audio-T8\h3_t8\readable_diagnostics.py` | import 时全量 sha256（~5s）改惰性 |
 | `h3-readable-diagnostics-lazy-solh3` | `BSAI-ComfyUI-Sol-H3\h3_t8\readable_diagnostics.py` | 同上（第二份副本） |
+| `alekpet-lazy-argos` | `ComfyUI_Custom_Nodes_AlekPet\ArgosTranslateNode\argos_translate_node.py` | `argostranslate`→stanza→spacy 顶层导入移进函数；该包净增量 6.05s → 2.09s（-5.7s 摊薄前） |
+| `qwentts-lazy-qwen-tts` | `ComfyUI-Qwen-TTS\nodes.py` | 顶层 `import qwen_tts` 改 `_ensure_qwen_tts()` 惰性；净增量 2.50s → 0.09s |
+| `layerstyle-lazy-timm` | `comfyui_layerstyle\py\ben_ultra.py` | `timm.models.layers` 三个符号改 4 处方法内导入；layerstyle 净增量 5.04s → 4.32s（BiRefNet 的 `@register_model` 装饰器仍需 timm） |
 
 ## pip 探测缓存要注意的两件事
 

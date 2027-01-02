@@ -1,0 +1,31 @@
+diff --git a/ArgosTranslateNode/argos_translate_node.py b/ArgosTranslateNode/argos_translate_node.py
+index a134b70..d117966 100644
+--- a/ArgosTranslateNode/argos_translate_node.py
++++ b/ArgosTranslateNode/argos_translate_node.py
+@@ -1,8 +1,8 @@
+ from server import PromptServer
+ from aiohttp import web
+ 
+-import argostranslate.package
+-import argostranslate.translate
++# BSAI perf: argostranslate 会拉进 stanza + spacy（实测净增量 ~5.7s，是全包最贵的单点），
++# 而它只在真正执行翻译节点时才用得到。改为函数内惰性导入，启动期零成本。
+ 
+ # Find packages https://www.argosopentech.com/argospm/index/
+ 
+@@ -119,6 +119,7 @@ async def argo_langs_support(request):
+ 
+ 
+ def installPackages(srcTrans, toTrans="en"):
++    import argostranslate.package
+     argostranslate.package.update_package_index()
+     available_packages = argostranslate.package.get_available_packages()
+     package_to_install = next(
+@@ -133,6 +134,7 @@ def installPackages(srcTrans, toTrans="en"):
+ def preTranslate(prompt, srcTrans, toTrans):
+     translate_text_prompt = None
+     if prompt and prompt.strip() != "":
++        import argostranslate.translate
+         installed_languages = argostranslate.translate.get_installed_languages()
+ 
+         from_lang = list(filter(lambda x: x.code == srcTrans, installed_languages))[0]

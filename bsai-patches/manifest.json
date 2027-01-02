@@ -62,6 +62,33 @@
       "snippet": "perf/sitecustomize-pip-probe-cache.snippet.py",
       "marker": "_bsai_install_pip_probe_cache",
       "why": "ComfyUI-Manager 的 prestartup 每次启动要跑 pip freeze + pip list×2 + pip show + pip --version，本机每次子进程 1.4~2.1s，合计 6~7s；给 pip list/freeze/show 加按 site-packages 指纹的磁盘缓存（同一进程内也命中），prestartup 8.5s→1.5s"
+    },
+    {
+      "id": "alekpet-lazy-argos",
+      "kind": "git",
+      "pack": "ComfyUI_Custom_Nodes_AlekPet",
+      "file": "ArgosTranslateNode/argos_translate_node.py",
+      "patch": "perf/alekpet-lazy-argos.patch",
+      "marker": "BSAI perf: argostranslate",
+      "why": "argostranslate 连带 stanza + spacy，实测净增量 5.7s（该包最大单点），只有真跑翻译节点才用得到；顶层两行 import 改为 installPackages/preTranslate 内惰性导入，包净增量 6.05s→2.09s（残余 1.74s 是 from server import PromptServer，真实启动里本体已加载）"
+    },
+    {
+      "id": "qwentts-lazy-qwen-tts",
+      "kind": "git",
+      "pack": "ComfyUI-Qwen-TTS",
+      "file": "nodes.py",
+      "patch": "perf/qwentts-lazy-qwen-tts.patch",
+      "marker": "_ensure_qwen_tts",
+      "why": "顶层 import qwen_tts 会拉 transformers/flash_attn/sox/librosa，净增量 2.5s；改成 _ensure_qwen_tts() 惰性加载，在 from_pretrained 与读 .qvp(torch.load) 前触发，包净增量 2.50s→0.09s"
+    },
+    {
+      "id": "layerstyle-lazy-timm",
+      "kind": "git",
+      "pack": "comfyui_layerstyle",
+      "file": "py/ben_ultra.py",
+      "patch": "perf/layerstyle-lazy-timm.patch",
+      "marker": "BSAI perf: timm(models.layers)",
+      "why": "ben_ultra 顶层 from timm.models.layers import ... 会拉 timm.models/timm.data（~1.9s），三个符号只在方法体内使用；改为 4 处方法内惰性导入，layerstyle 净增量 5.04s→4.32s。剩余 timm 1.3s 来自 BiRefNet_legacy 的 @register_model 装饰器（类定义期强制），不可延后"
     }
   ]
 }
