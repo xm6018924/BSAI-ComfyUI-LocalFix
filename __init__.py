@@ -689,6 +689,8 @@ except Exception as e:                                    # 绝不因引导失�
 
 _T8_PLUGIN_DIR = "Comfyui-Magi2-Lightning-T8"
 _T8_HOOK_MARKER = "# ==== BSAI LocalFix: T8 INT8 ConvRot 编码器"
+_T8_HOOK_END_MARKER = "# ==== BSAI LocalFix end ==="
+_T8_HOOK_REF_TAG = "register_t8_modules"
 
 _T8_HOOK_BLOCK = '''# ==== BSAI LocalFix: T8 INT8 ConvRot 编码器支持（自动注入，勿手改）====
 try:
@@ -699,6 +701,9 @@ try:
     import bsai_t8_encoder as _bsai_t8
     from .backend import encoders as _t8_enc, text as _t8_text
     _bsai_t8.apply(_t8_enc, _t8_text)
+    import bsai_t8_refiner_backend as _bsai_ref
+    from .backend import vae2_2 as _t8_vae2, turbo_vaed as _t8_turbo
+    _bsai_ref.register_t8_modules(vae2_2=_t8_vae2, turbo_vaed=_t8_turbo, text=_t8_text)
 except Exception as _bsai_e:
     print("[BSAI LocalFix] T8 encoder hook 异常(已忽略):", _bsai_e)
 # ==== BSAI LocalFix end ====
@@ -706,7 +711,11 @@ except Exception as _bsai_e:
 
 
 def _ensure_t8_encoder_hook():
-    """幂等：把接入扁平 INT8 ConvRot 编码器的 hook 补进 T8 __init__.py。"""
+    """幂等：把接入扁平 INT8 ConvRot 编码器的 hook 补进 T8 __init__.py。
+
+    旧块若缺 refiner 后端注册（``register_t8_modules``），整段替换刷新；
+    已是最新则跳过。
+    """
     init_py = os.path.join(_custom_nodes_dir(), _T8_PLUGIN_DIR, "__init__.py")
     if not os.path.isfile(init_py):
         return 0
@@ -716,17 +725,35 @@ def _ensure_t8_encoder_hook():
     except Exception as e:
         print(f"[BSAI LocalFix] 读取 T8 __init__.py 失败: {e}")
         return 0
-    if _T8_HOOK_MARKER in src:
+
+    start = src.find(_T8_HOOK_MARKER)
+    if start == -1:
+        try:
+            if not src.endswith("\n"):
+                src += "\n"
+            with open(init_py, "w", encoding="utf-8", newline="\n") as f:
+                f.write(src + "\n" + _T8_HOOK_BLOCK)
+            print("[BSAI LocalFix] 已注入 T8 INT8 ConvRot 编码器 hook（bsai_t8_encoder）")
+            return 1
+        except Exception as e:
+            print(f"[BSAI LocalFix] T8 编码器 hook 注入失败: {e}")
+            return 0
+
+    if _T8_HOOK_REF_TAG in src:
+        return 0  # 已是最新块
+    end = src.find(_T8_HOOK_END_MARKER, start)
+    if end == -1:
         return 0
+    nl = src.find("\n", end)
+    nl = len(src) if nl == -1 else nl
+    new_src = src[:start] + _T8_HOOK_BLOCK + src[nl:]
     try:
-        if not src.endswith("\n"):
-            src += "\n"
         with open(init_py, "w", encoding="utf-8", newline="\n") as f:
-            f.write(src + "\n" + _T8_HOOK_BLOCK)
-        print("[BSAI LocalFix] 已注入 T8 INT8 ConvRot 编码器 hook（bsai_t8_encoder）")
+            f.write(new_src)
+        print("[BSAI LocalFix] 已刷新 T8 hook（补注册 refiner 后端模块）")
         return 1
     except Exception as e:
-        print(f"[BSAI LocalFix] T8 编码器 hook 注入失败: {e}")
+        print(f"[BSAI LocalFix] T8 hook 刷新失败: {e}")
         return 0
 
 
