@@ -614,7 +614,12 @@ def _ensure_manager_pip_blacklist(user_root=None):
     """
     import os
 
-    entries = ("git+https://github.com/facebookresearch/sam2",)
+    entries = ("git+https://github.com/facebookresearch/sam2",
+               # 非 contrib 版 opencv 会覆盖 contrib 的 cv2/，把 ximgproc 打残
+               # （LayerStyle 的 guidedFilter 直接 import 失败）。Manager 的
+               # pip_block_reason 按规范化包名匹配，这里按包名挡，任何版本说明都拦得住。
+               "opencv-python",
+               "opencv-python-headless")
 
     def _user_dir():
         if user_root:
@@ -729,3 +734,113 @@ try:
     _ensure_t8_encoder_hook()
 except Exception as e:                                    # 绝不因引导失败影响启动
     print(f"[BSAI LocalFix] T8 编码器 hook 自愈异常(已忽略): {e}")
+
+
+# ---- BSAI LocalFix: opencv 三包互踩自愈检查 ----
+# 现象（2027-01-02 启动日志）：
+#     # dzNodes: LayerStyle -> Cannot import name 'guidedFilter' from 'cv2.ximgproc'
+#     cv2 5.1.0 / cv2.ximgproc 只剩 7 个符号 / hasattr(cv2.ximgproc,'guidedFilter')=False
+# 根因：pip 里三个同名 cv2 发行包并存，谁后装谁覆盖 site-packages/cv2/：
+#     opencv-contrib-python 5.0.0.93（真正带 ximgproc）+ opencv-python 5.1.0.95
+#     + opencv-python-headless 5.1.0.95（多半是 ComfyUI-Manager 启动装依赖时拉进来的）
+# 启动阶段**不做 pip 操作**（会锁文件、拖慢/卡住启动、还要联网），只做两件事：
+#   1) 校验 cv2.ximgproc.guidedFilter，坏了就明确报出来 + 指出修复脚本；
+#   2) 把 repair 脚本作为固定入口放在本仓库（bsai_fix_opencv.py），关掉 ComfyUI 后一条命令修。
+
+
+def _opencv_contrib_state():
+    try:
+        import cv2
+    except Exception as e:
+        return False, f"import cv2 失败: {e}"
+    ver = getattr(cv2, "__version__", "?")
+    mod = getattr(cv2, "ximgproc", None)
+    if mod is None:
+        return False, f"cv2 {ver}: 没有 ximgproc（非 contrib 版）"
+    n = len([a for a in dir(mod) if not a.startswith("_")])
+    if not hasattr(mod, "guidedFilter"):
+        return False, f"cv2 {ver}: ximgproc 缺 guidedFilter（仅 {n} 个符号，被非 contrib 包覆盖）"
+    return True, f"cv2 {ver}: ximgproc 完整（{n} 个符号）"
+
+
+def _ensure_opencv_contrib():
+    ok, info = _opencv_contrib_state()
+    if ok:
+        return 0
+    vers = []
+    try:
+        from importlib import metadata as _md
+        for name in ("opencv-contrib-python", "opencv-python", "opencv-python-headless"):
+            try:
+                vers.append(f"{name}=={_md.version(name)}")
+            except Exception:
+                pass
+    except Exception:
+        pass
+    fix = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bsai_fix_opencv.py")
+    print("[BSAI LocalFix] opencv 检查未通过: " + info)
+    if vers:
+        print("[BSAI LocalFix]   已装同名 cv2 包: " + ", ".join(vers)
+              + " —— 非 contrib 版覆盖了 contrib 的 cv2/，LayerStyle 等节点会缺算子")
+    print("[BSAI LocalFix]   关掉 ComfyUI 后修: "
+          ".\\python\\python.exe -s custom_nodes\\_BSAI_LocalFix\\bsai_fix_opencv.py"
+          + ("" if os.path.isfile(fix) else f"（脚本缺失，当前应位于 {fix}）"), flush=True)
+    return 1
+
+
+try:
+    _ensure_opencv_contrib()
+except Exception as e:                                    # 绝不因引导失败影响启动
+    print(f"[BSAI LocalFix] opencv 检查异常(已忽略): {e}")
+
+
+# ---- BSAI LocalFix: Impact Pack wildcard 路径去绝对化 ----
+# 现象：启动日志 `[Impact Pack] custom_wildcards path not found:
+#        C:\BSAI\ComfyUI-BSAI_pro_v43\...\custom_wildcards`。
+# impact-pack.ini 里被别的整合包（v43）写成了绝对路径，本机 kano 里该目录不存在，
+# 插件回落默认目录（功能没坏，但每boot刷警告，且违反"BSAI 一律相对路径"的口径）。
+# 处置：把 ini 里的 custom_wildcards 改写成本机相对路径（相对基准 = 整合包根，启动器
+# `cd /d %~dp0` 后即 cwd），插件自己再回写成绝对路径时下次启动再掰回来，幂等。
+
+
+_IMPACT_INI_REL = os.path.join("ComfyUI", "custom_nodes", "comfyui-impact-pack", "impact-pack.ini")
+_IMPACT_WILD_REL = r"ComfyUI\custom_nodes\comfyui-impact-pack\custom_wildcards"
+
+
+def _ensure_impact_wildcards_relative():
+    ini = os.path.join(_custom_nodes_dir(), "comfyui-impact-pack", "impact-pack.ini")
+    if not os.path.isfile(ini):
+        return 0
+    try:
+        with open(ini, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except Exception:
+        return 0
+    changed = False
+    out = []
+    for ln in lines:
+        stripped = ln.strip()
+        if stripped.startswith("custom_wildcards"):
+            key, _, val = stripped.partition("=")
+            val = val.strip()
+            # 只动绝对路径（其它整合包留下的 / 插件回写的），相对路径一律尊重
+            if os.path.isabs(val) or (len(val) > 2 and val[1] == ":"):
+                ln = f"{key.strip()} = {_IMPACT_WILD_REL}"
+                changed = True
+        out.append(ln)
+    if not changed:
+        return 0
+    try:
+        with open(ini, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(out) + "\n")
+        print(f"[BSAI LocalFix] 已把 Impact Pack 的 custom_wildcards 改成相对路径: {_IMPACT_WILD_REL}")
+        return 1
+    except Exception as e:
+        print(f"[BSAI LocalFix] Impact Pack wildcard 路径改写失败(已忽略): {e}")
+        return 0
+
+
+try:
+    _ensure_impact_wildcards_relative()
+except Exception as e:                                    # 绝不因引导失败影响启动
+    print(f"[BSAI LocalFix] Impact Pack 路径检查异常(已忽略): {e}")
