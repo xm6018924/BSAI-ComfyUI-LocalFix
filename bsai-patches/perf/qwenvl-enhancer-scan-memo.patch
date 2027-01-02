@@ -1,0 +1,65 @@
+diff --git a/AILab_QwenVL_GGUF_PromptEnhancer.py b/AILab_QwenVL_GGUF_PromptEnhancer.py
+index a978803..f667701 100644
+--- a/AILab_QwenVL_GGUF_PromptEnhancer.py
++++ b/AILab_QwenVL_GGUF_PromptEnhancer.py
+@@ -38,6 +38,18 @@ import sys
+ sys.path.append(str(Path(__file__).parent))
+ from AILab_QwenVL import PROMPT_CACHE, ensure_cuda_vram_headroom, get_cache_key, get_alternative_cache_key, save_prompt_cache, CAMERA_TAG_OPTIONS, CAMERA_TAG_TOOLTIP, CAMERA_TAG_DESCRIPTIONS, STYLE_TAG_OPTIONS, STYLE_TAG_TOOLTIP, STYLE_TAG_DESCRIPTIONS, add_danbooru_guidance, camera_directive_location, style_reference_guard
+ from AILab_QwenVL_GGUF import read_gguf_architecture, find_in_llm_paths, _filter_kwargs_for_callable
++
++# BSAI 启动提速补丁（见 qwenvl_scan_log.py）：INPUT_TYPES 每次被调用都会重建模型清单，
++# 原先每次都 rglob 整个 models 目录（~1.5s/次，一次启动累计几十次）。这里改走带 TTL 的目录列举缓存。
++try:
++    from qwenvl_scan_log import list_gguf_files as _bsai_list_gguf_files, report_local_models as _bsai_report_local_models
++except Exception:  # 缓存模块缺失时退回原行为，不影响功能
++    _bsai_list_gguf_files = None
++    _bsai_report_local_models = None
++
++# 模型清单本身也做进程内短缓存：目录内容不变时不必反复拼装 catalog。
++_BSAI_CATALOG_CACHE = {"ts": 0.0, "data": None}
++_BSAI_CATALOG_TTL = 30.0
+ from qwenvl_presets import (
+     TEXT_STYLE_NAMES, TEXT_PROMPTS, TEXT_DURATIONS, TRANSLATION_PROMPT,
+     DURATION_OPTIONS, DEFAULT_DURATION, resolve_text_style,
+@@ -129,7 +141,8 @@ class AILab_QwenVL_GGUF_PromptEnhancer:
+         if not base_dir.exists() or not base_dir.is_dir():
+             return local_models
+         try:
+-            for gguf_file in base_dir.rglob("*.gguf"):
++            gguf_files = _bsai_list_gguf_files(base_dir) if _bsai_list_gguf_files else base_dir.rglob("*.gguf")
++            for gguf_file in gguf_files:
+                 if not gguf_file.is_file():
+                     continue
+                 # Skip mmproj files — they are vision projectors, not text models
+@@ -150,11 +163,18 @@ class AILab_QwenVL_GGUF_PromptEnhancer:
+         except PermissionError:
+             pass
+         if local_models:
+-            print(f"[QwenVL] Discovered {len(local_models)} local GGUF text model(s) on disk")
++            if _bsai_report_local_models:
++                _bsai_report_local_models("local GGUF text model(s)", local_models.keys())
++            else:
++                print(f"[QwenVL] Discovered {len(local_models)} local GGUF text model(s) on disk")
+         return local_models
+ 
+     @staticmethod
+     def load_gguf_models():
++        _now = time.monotonic()
++        _cached = _BSAI_CATALOG_CACHE["data"]
++        if _cached is not None and (_now - _BSAI_CATALOG_CACHE["ts"]) < _BSAI_CATALOG_TTL:
++            return _cached
+         fallback = {
+             "base_dir": "LLM/GGUF",
+             "models": {},
+@@ -232,7 +252,10 @@ class AILab_QwenVL_GGUF_PromptEnhancer:
+             models.update(local_models)
+             existing_filenames.update(Path(e.get("filename", "")).name for e in local_models.values() if e.get("filename"))
+ 
+-        return {"base_dir": base_dir, "models": models}
++        _result = {"base_dir": base_dir, "models": models}
++        _BSAI_CATALOG_CACHE["ts"] = time.monotonic()
++        _BSAI_CATALOG_CACHE["data"] = _result
++        return _result
+ 
+     @classmethod
+     def INPUT_TYPES(cls):

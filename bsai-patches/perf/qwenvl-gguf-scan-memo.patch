@@ -1,0 +1,40 @@
+diff --git a/AILab_QwenVL_GGUF.py b/AILab_QwenVL_GGUF.py
+index 60c5795..355d24e 100644
+--- a/AILab_QwenVL_GGUF.py
++++ b/AILab_QwenVL_GGUF.py
+@@ -47,6 +47,13 @@ from AILab_OutputCleaner import OutputCleanConfig, clean_model_output, prompt_ou
+ from chat_service import normalize_minimax_output
+ from wildcard_util import expand_wildcard_tokens
+ 
++# BSAI 启动提速补丁（见 qwenvl_scan_log.py）：目录列举改走带 TTL 缓存，避免反复 rglob models 目录
++try:
++    from qwenvl_scan_log import list_gguf_files as _bsai_list_gguf_files, report_local_models as _bsai_report_local_models
++except Exception:
++    _bsai_list_gguf_files = None
++    _bsai_report_local_models = None
++
+ # Simple global variable to store last generated prompt
+ LAST_SAVED_PROMPT = None
+ 
+@@ -244,7 +251,8 @@ def _scan_local_gguf_models(base_dir: Path, existing_filenames: set[str]) -> dic
+     # Walk all subdirectories and collect .gguf files grouped by parent directory
+     dirs_with_gguf: dict[Path, list[Path]] = {}
+     try:
+-        for gguf_file in base_dir.rglob("*.gguf"):
++        gguf_files = _bsai_list_gguf_files(base_dir) if _bsai_list_gguf_files else base_dir.rglob("*.gguf")
++        for gguf_file in gguf_files:
+             if gguf_file.is_file():
+                 parent = gguf_file.parent
+                 dirs_with_gguf.setdefault(parent, []).append(gguf_file)
+@@ -285,7 +293,10 @@ def _scan_local_gguf_models(base_dir: Path, existing_filenames: set[str]) -> dic
+             }
+ 
+     if local_models:
+-        print(f"[QwenVL] Discovered {len(local_models)} local GGUF model(s) on disk")
++        if _bsai_report_local_models:
++            _bsai_report_local_models("local GGUF model(s)", local_models.keys())
++        else:
++            print(f"[QwenVL] Discovered {len(local_models)} local GGUF model(s) on disk")
+ 
+     return local_models
+ 

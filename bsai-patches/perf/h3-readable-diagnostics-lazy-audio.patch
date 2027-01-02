@@ -1,0 +1,50 @@
+diff --git a/h3_t8/readable_diagnostics.py b/h3_t8/readable_diagnostics.py
+index 269bd5a9..890a835b 100644
+--- a/h3_t8/readable_diagnostics.py
++++ b/h3_t8/readable_diagnostics.py
+@@ -18,11 +18,31 @@ def _digest(path):
+         return None
+ 
+ 
+-# This is an import-time *disk observation*, not proof of another module's bytecode.
+-IMPORT_OBSERVATIONS = {str(Path(module.__file__).resolve()): _digest(module.__file__)
+-                       for module in list(sys.modules.values())
+-                       if getattr(module, "__file__", None)
+-                       and str(ROOT / "h3_t8") in str(Path(module.__file__).resolve())}
++# This is a *disk observation* taken at first use, not proof of another module's bytecode.
++# BSAI 启动提速：原实现在 import 时对 sys.modules 里每个模块都做 Path().resolve() + sha256，
++# 单次导入要 5s 上下（ComfyUI 冷启动的固定开销）。改为首次诊断时才计算，且先用字符串筛掉
++# 绝大多数无关模块，再做 resolve/hash。
++_IMPORT_OBSERVATIONS = None
++
++
++def _import_observations():
++    global _IMPORT_OBSERVATIONS
++    if _IMPORT_OBSERVATIONS is None:
++        h3_root = str(ROOT / "h3_t8")
++        observations = {}
++        for module in list(sys.modules.values()):
++            raw = getattr(module, "__file__", None)
++            if not raw or h3_root not in str(raw):
++                continue
++            try:
++                resolved = str(Path(raw).resolve())
++            except OSError:
++                continue
++            if h3_root not in resolved:
++                continue
++            observations[resolved] = _digest(raw)
++        _IMPORT_OBSERVATIONS = observations
++    return _IMPORT_OBSERVATIONS
+ 
+ 
+ def diagnose_node_source(node_id, node_classes):
+@@ -38,7 +58,7 @@ def diagnose_node_source(node_id, node_classes):
+         module = sys.modules.get(cls.__module__)
+         path = getattr(module, "__file__", None) or inspect.getfile(cls)
+         path = str(Path(path).resolve())
+-        before, now = IMPORT_OBSERVATIONS.get(path), _digest(path)
++        before, now = _import_observations().get(path), _digest(path)
+         changed = before is not None and now != before
+         if changed:
+             warnings.append("磁盘文件在诊断模块导入后变化；当前运行实例可能仍是旧实现，请自行重启后核验。")

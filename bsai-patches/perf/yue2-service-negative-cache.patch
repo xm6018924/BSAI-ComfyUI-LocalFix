@@ -1,0 +1,53 @@
+diff --git a/nodes.py b/nodes.py
+index 93465a1..f27b5c6 100644
+--- a/nodes.py
++++ b/nodes.py
+@@ -13,11 +13,37 @@ NONE_CHOICE = "不使用"
+ BACKBONES = ["YuE2-3B", "YuE2-RS-FTW-4.6B_v2", "YuE2-3B-RS-TW-2.0x0.75"]
+ 
+ 
++# BSAI 启动/刷新提速：服务没起时，连 8189 的失败连接在本机要耗到超时（~2s/次），
++# 每个 YuE2 节点在 INPUT_TYPES 里各探一次，一次 /object_info 就白等 ~8s。
++# 这里做「服务不可达」负缓存（30s）与正向短缓存（5s），服务不可达期间直接返回占位项。
++_SERVICE_DOWN_UNTIL = 0.0
++_SERVICE_DOWN_COOLDOWN = 30.0
++_CHOICE_CACHE: dict[tuple[str, str], tuple[float, list[str]]] = {}
++_CHOICE_TTL = 5.0
++
++
++def _service_reachable() -> bool:
++    return time.monotonic() >= _SERVICE_DOWN_UNTIL
++
++
++def _mark_service_down() -> None:
++    global _SERVICE_DOWN_UNTIL
++    _SERVICE_DOWN_UNTIL = time.monotonic() + _SERVICE_DOWN_COOLDOWN
++
++
+ def _record_choices(path: str, key: str, *, empty: str, predicate=None) -> list[str]:
+     """Return refreshable ComfyUI combo labels without starting the service."""
++    if not _service_reachable():
++        return [empty]
++    cache_key = (path, key)
++    hit = _CHOICE_CACHE.get(cache_key)
++    now = time.monotonic()
++    if hit is not None and (now - hit[0]) < _CHOICE_TTL:
++        return list(hit[1])
+     try:
+         records = client.request(path, timeout=2).get(key, [])
+     except Exception:
++        _mark_service_down()
+         return [empty]
+     choices = []
+     for item in records:
+@@ -36,7 +62,9 @@ def _record_choices(path: str, key: str, *, empty: str, predicate=None) -> list[
+                     title = f"第 {step} 步 · {title}"
+             title = "4.6B v2 · " + title
+         choices.append(f"{title} [{ident}]")
+-    return choices or [empty]
++    result = choices or [empty]
++    _CHOICE_CACHE[cache_key] = (now, list(result))
++    return result
+ 
+ 
+ def style_model_choices() -> list[str]:

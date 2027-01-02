@@ -4,3 +4,7 @@ __pycache__/
 *.bak-*
 .idea/
 .vscode/
+
+# bsai-patches 运行态产物
+bsai-patches/last-run.json
+bsai-patches/_bak/

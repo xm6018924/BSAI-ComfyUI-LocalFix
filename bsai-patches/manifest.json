@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "_doc": "BSAI 冷启动提速补丁清单。git 补丁只改我这几个片段，上游其它更新保留；snippet 是往文件末尾追加的整块代码。检测靠 marker（补丁存在时该字符串一定在目标文件里），所以日常运行不 spawn git，只在 marker 缺失时才尝试打补丁。",
+  "items": [
+    {
+      "id": "qwenvl-gguf-scan-memo",
+      "kind": "git",
+      "pack": "ComfyUI-QwenVL-Mod",
+      "file": "AILab_QwenVL_GGUF.py",
+      "patch": "perf/qwenvl-gguf-scan-memo.patch",
+      "marker": "_bsai_list_gguf_files",
+      "why": "QwenVL 每个 INPUT_TYPES 都 rglob('*.gguf')（~1.5s），一次启动 29 次、日志刷 263 行；改走 60s TTL 扫描缓存 + 日志去抖"
+    },
+    {
+      "id": "qwenvl-enhancer-scan-memo",
+      "kind": "git",
+      "pack": "ComfyUI-QwenVL-Mod",
+      "file": "AILab_QwenVL_GGUF_PromptEnhancer.py",
+      "patch": "perf/qwenvl-enhancer-scan-memo.patch",
+      "marker": "_BSAI_CATALOG_CACHE",
+      "why": "同上，另外给模型清单加 30s 进程内 memo"
+    },
+    {
+      "id": "yue2-service-negative-cache",
+      "kind": "git",
+      "pack": "Comfyui-YuE2-T8",
+      "file": "nodes.py",
+      "patch": "perf/yue2-service-negative-cache.patch",
+      "marker": "_SERVICE_DOWN_COOLDOWN",
+      "why": "_record_choices() 在 INPUT_TYPES 里探本机 8189，本机「连接被拒」也要耗到 2s 超时；加 30s 负缓存 + 5s 正缓存（INPUT_TYPES 11.6s→5.6s，/object_info 24s→9.1s）"
+    },
+    {
+      "id": "h3-readable-diagnostics-lazy-audio",
+      "kind": "git",
+      "pack": "comfyui-minimax-h3-audio-T8",
+      "file": "h3_t8/readable_diagnostics.py",
+      "patch": "perf/h3-readable-diagnostics-lazy-audio.patch",
+      "marker": "_import_observations",
+      "why": "import 时对 sys.modules 全量 Path().resolve()+sha256（~5s）；改成首次诊断时才惰性算"
+    },
+    {
+      "id": "h3-readable-diagnostics-lazy-solh3",
+      "kind": "git",
+      "pack": "BSAI-ComfyUI-Sol-H3",
+      "file": "h3_t8/readable_diagnostics.py",
+      "patch": "perf/h3-readable-diagnostics-lazy-solh3.patch",
+      "marker": "_import_observations",
+      "why": "同上（该文件的第二份副本）"
+    },
+    {
+      "id": "sitecustomize-pd-cache",
+      "kind": "snippet",
+      "target": "python/Lib/site-packages/sitecustomize.py",
+      "snippet": "perf/sitecustomize-packages-distributions.snippet.py",
+      "marker": "_bsai_install_packages_distributions_cache",
+      "why": "importlib.metadata.packages_distributions() 冷调用 11–15s（transformers is_flash_attn_2_available 必经）；按 site-packages 分发指纹做磁盘缓存"
+    },
+    {
+      "id": "sitecustomize-pip-probe-cache",
+      "kind": "snippet",
+      "target": "python/Lib/site-packages/sitecustomize.py",
+      "snippet": "perf/sitecustomize-pip-probe-cache.snippet.py",
+      "marker": "_bsai_install_pip_probe_cache",
+      "why": "ComfyUI-Manager 的 prestartup 每次启动要跑 pip freeze + pip list×2 + pip show + pip --version，本机每次子进程 1.4~2.1s，合计 6~7s；给 pip list/freeze/show 加按 site-packages 指纹的磁盘缓存（同一进程内也命中），prestartup 8.5s→1.5s"
+    }
+  ]
+}
